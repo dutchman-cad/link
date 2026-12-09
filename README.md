@@ -6,6 +6,8 @@ It does not embed, link, or modify SolidCraft. Nothing is uploaded or published.
 
 Requires Blender 4.2+ and SolidCraft with authenticated control-channel support.
 
+Part of [Dutchman CAD](https://github.com/dutchman-cad), with [Dutchman Convert](https://github.com/dutchman-cad/dutchman), which turns designs from other CAD programs into SolidCraft files. Questions and news: our [Discord](https://discord.gg/yTcseBEdeu).
+
 ## Install
 
 Create an extension zip with these files at its root:
