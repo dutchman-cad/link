@@ -18,7 +18,7 @@ import unittest
 try:
     import bpy
 except ImportError:  # unittest discovery outside Blender
-    raise unittest.SkipTest('run inside Blender; see the README')
+    raise unittest.SkipTest('run inside Blender; see tests/test_live.py')
 from mathutils import Vector
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -86,9 +86,13 @@ def setup_render(objects):
         if obj not in objects:
             bpy.data.objects.remove(obj, do_unlink=True)
     scene = bpy.context.scene
-    # Blender 4.2-4.x calls EEVEE 'BLENDER_EEVEE_NEXT'; 5.x went back to 'BLENDER_EEVEE'.
-    engines = scene.render.bl_rna.properties['engine'].enum_items.keys()
-    scene.render.engine = 'BLENDER_EEVEE_NEXT' if 'BLENDER_EEVEE_NEXT' in engines else 'BLENDER_EEVEE'
+    # Workbench with its studio light: edges stay readable at any part size.
+    scene.render.engine = 'BLENDER_WORKBENCH'
+    shading = scene.display.shading
+    shading.light = 'STUDIO'
+    shading.color_type = 'MATERIAL'
+    shading.show_cavity = True
+    shading.show_object_outline = True
     scene.render.resolution_x = 640
     scene.render.resolution_y = 480
     scene.render.resolution_percentage = 100
@@ -107,21 +111,12 @@ def setup_render(objects):
     cam_data.ortho_scale = size * 1.1
     cam_data.clip_start = .0001
     scene.camera = cam
-    for name, offset, energy in [('Key', (1, -1, 2), 70), ('Fill', (-1, 0, 1), 35)]:
-        data = bpy.data.lights.new(name, 'AREA')
-        data.energy = energy
-        data.shape = 'DISK'
-        data.size = size
-        light = bpy.data.objects.new(name, data)
-        scene.collection.objects.link(light)
-        light.location = center + Vector(offset) * size
-        light.rotation_euler = (center - light.location).to_track_quat('-Z', 'Y').to_euler()
-    scene.world.color = (.16, .16, .16)
 
 
 addon = install()
 settings = bpy.context.scene.dutchman_link
 TOKEN = addon.transport.token_path(PORT).read_text().strip()
+assert not settings.token
 settings.port = PORT
 assert settings.interval == 1 and settings.keep_materials
 # Start with the actual --sample design, then add two small, deterministic test bodies.
@@ -174,6 +169,90 @@ assert untouched.as_pointer() == untouched_pointer
 assert untouched.data.as_pointer() == untouched_mesh
 assert untouched.data.materials[0] == material
 render(SHOTS / 'after.png')
+# Picking linked objects selects their bodies in SolidCraft.
+def selected_there():
+    with addon.transport.Client(PORT, TOKEN) as client:
+        return sorted(i['name'] for i in client.execute('selection.get', {'detail': False})['items'])
+
+
+def pick(*objects):
+    for obj in collection.objects:
+        obj.select_set(obj in objects)
+    bpy.context.view_layer.update()
+
+
+pick(changed)
+wait_for(lambda: selected_there() == ['Link changed'])
+pick(changed, untouched)
+wait_for(lambda: selected_there() == ['Link changed', 'Link untouched'])
+pick()
+wait_for(lambda: selected_there() == [])
+# An open sketch is left alone, and the pick is sent once it is finished.
+execute('sketch.create', {'plane': 'XY', 'name': 'Open sketch'})
+pick(changed)
+wait_for(lambda: 'a sketch is open' in settings.status)
+assert selected_there() == []
+execute('sketch.finish')
+wait_for(lambda: selected_there() == ['Link changed'])
+execute('timeline.delete', {'feature': 'Open sketch'})
+# Switched off, picks stay in Blender.
+settings.sync_selection = False
+pick(untouched)
+deadline = session.next_poll
+wait_for(lambda: not session.busy and session.next_poll > deadline, timeout=20)
+assert 'Link untouched' not in selected_there()
+pick()
+settings.sync_selection = True
+
+
+def passed_polls(count=2):
+    for _ in range(count):
+        deadline = session.next_poll
+        wait_for(lambda: not session.busy and session.next_poll > deadline, timeout=20)
+
+
+def select_there(*names):
+    execute('select.set', {'items': [{'type': 'body', 'name': n} for n in names]})
+
+
+# Deleting a picked body in SolidCraft must not replace what is selected there.
+execute('sketch.create', {'plane': 'XY', 'name': 'Picked sketch'})
+execute('sketch.rectangle.two_point', {'p0': [150, 0], 'p1': [160, 10]})
+execute('sketch.finish')
+execute('solid.extrude', {'sketch': 'Picked sketch', 'distance': 10, 'operation': 'new',
+                          'body_name': 'Picked'})
+wait_for(lambda: any(o.get('dutchman_body') == 'Picked' for o in collection.objects))
+pick(next(o for o in collection.objects if o['dutchman_body'] == 'Picked'))
+wait_for(lambda: selected_there() == ['Picked'])
+# Hold the polls, so the selection made there is in place before Link hears of the delete.
+wait_for(lambda: not session.busy)
+session.next_poll = float('inf')
+execute('timeline.delete', {'feature': 'Picked sketch'})
+select_there('Link untouched')
+session.next_poll = 0
+wait_for(lambda: not any(o.get('dutchman_body') == 'Picked' for o in collection.objects))
+passed_polls()
+assert selected_there() == ['Link untouched'], selected_there()
+# Another design in a tab of its own: nothing is imported from it or selected in it.
+linked_design = execute('document.revision')['document_id']
+names, meshes = {o.name for o in collection.objects}, {o.data.as_pointer() for o in collection.objects}
+execute('file.new', {'name': 'Another design', 'new_tab': True})
+execute('sketch.create', {'plane': 'XY', 'name': 'Same name sketch'})
+execute('sketch.rectangle.two_point', {'p0': [0, 0], 'p1': [10, 10]})
+execute('sketch.finish')
+execute('solid.extrude', {'sketch': 'Same name sketch', 'distance': 5, 'operation': 'new',
+                          'body_name': 'Link changed'})
+wait_for(lambda: 'another design' in settings.status)
+pick(changed)
+passed_polls()
+assert selected_there() == [], selected_there()
+assert {o.name for o in collection.objects} == names
+assert {o.data.as_pointer() for o in collection.objects} == meshes
+execute('document.activate', {'document_id': linked_design})
+wait_for(lambda: settings.status.startswith('Linked —'))
+passed_polls()
+assert selected_there() == ['Link untouched'], selected_there()
+pick()
 # No edit: a completed poll must leave all meshes alone.
 updates = session.updates
 deadline = session.next_poll
@@ -221,7 +300,7 @@ report = dict(blender=bpy.app.version_string, sample=initial['name'], names=sort
               changed_before=old_geometry, changed_after=geometry(changed),
               checks=['extension install/enable', 'sample names/count', 'live geometry update',
                       'unchanged mesh identity', 'object identity', 'transform', 'modifier',
-                      'materials', 'add/delete', 'staging cleanup', 'source colours', 'export error/recovery', 'unlink', 'bad token', 'offline'],
+                      'materials', 'add/delete', 'staging cleanup', 'source colours', 'export error/recovery', 'selection sync', 'selection kept on delete', 'other design', 'unlink', 'bad token', 'offline'],
               shots=[str(SHOTS / 'before.png'), str(SHOTS / 'after.png')])
 (SHOTS / 'test-results.json').write_text(json.dumps(report, indent=2))
 print('DUTCHMAN LINK PASS: ' + json.dumps(report), flush=True)

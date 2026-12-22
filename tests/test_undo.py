@@ -45,6 +45,16 @@ def fake_poll(port, token, previous, *linked):
 
 
 addon.transport.poll = fake_poll
+# Undo and the import after it must not replace the selection in SolidCraft.
+sent = []
+
+
+def fake_select(*args):
+    sent.append(args[2])
+    return 'sent'
+
+
+addon.transport.select = fake_select
 
 
 def linked():
@@ -115,6 +125,7 @@ def steps():
         yield up_to_date
     source['height'] = 5
     yield up_to_date
+    assert sent == [], sent
     print('UNDO AND REDO OK', flush=True)
 
     # Deleting the linked collection ends the link and says why.

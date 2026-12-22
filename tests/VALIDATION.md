@@ -2,12 +2,14 @@
 
 ## Latest live run
 
-- SolidCraft 0.22.1, the official Linux x86_64 release (checksum checked against `SHA256SUMS.txt`),
-  started with `--sample --control 17894` under Xvfb.
-- Blender 5.2.0 LTS from Flathub, run headless, with the token folder shared into the sandbox
-  (`--filesystem=~/.local/share/solidcraft:ro`).
-- `tests/test_transport.py`: 4 passed.
-- `tests/test_link.py`: passed. Checks:
+- SolidCraft 0.69.1, Linux x86_64 release, started with `--sample --control` on an Xvfb display.
+- Blender 5.3 from Flathub, run headless on a throwaway profile.
+- `tests/test_transport.py`: 7 passed.
+- `tests/test_live.py` (which runs `tests/test_reconcile.py`, `tests/test_sync.py`,
+  `tests/test_undo.py` with Blender's window open, and `tests/test_link.py`): passed.
+- `tests/test_reconcile.py`, `tests/test_sync.py`, and `tests/test_undo.py` also passed on the
+  official Blender 4.2.23 build.
+  `test_link.py` checks:
   - extension install and enable;
   - sample names and count;
   - a live geometry update, keeping unchanged mesh identity, object identity, transform, modifier,
@@ -16,6 +18,9 @@
   - staging cleanup;
   - source colours;
   - export error and recovery;
+  - selection sync, including an open sketch and the switch turned off;
+  - a delete that leaves SolidCraft's selection alone, and a second design that is neither
+    imported nor selected in;
   - unlink, bad token, and offline.
 
 ## Found by the live run, and fixed
@@ -31,15 +36,4 @@
 
 ## How to run it
 
-```sh
-# Terminal 1: SolidCraft with a control port (a display, or Xvfb).
-SOLIDCRAFT_CONTROL_TOKEN=$(openssl rand -hex 32) solidcraft --sample --control 17894
-
-# Terminal 2: from this repository.
-python3 -m unittest discover -s tests -p test_transport.py -v
-DUTCHMAN_SHOTS="$PWD/shots" DUTCHMAN_TEST_PORT=17894 \
-  flatpak run --filesystem=~/.local/share/solidcraft:ro --filesystem="$PWD" \
-  org.blender.Blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_link.py"
-```
-
-The Blender test writes `before.png`, `after.png`, and `test-results.json` to `DUTCHMAN_SHOTS`.
+See the Validation section of the README.

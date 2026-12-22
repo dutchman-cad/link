@@ -43,6 +43,8 @@ class TransportTests(unittest.TestCase):
                 pass
             def call(self, *args):
                 return {'name': 'Design', 'bodies': [{'name': 'Cube'}]}
+            def execute(self, command, params=None):
+                return {'document_id': 'one'}
         bodies = [{'name': 'Cube', 'hash': 'first'}]
         with patch.object(transport, 'Client', FakeClient), patch.object(transport, 'export_snapshot', return_value=bodies):
             first = transport.poll(7878, 'secret', None)
@@ -50,6 +52,56 @@ class TransportTests(unittest.TestCase):
             bodies[0]['hash'] = 'changed colour'
             changed = transport.poll(7878, 'secret', first['revision'])
             self.assertNotEqual(first['revision'], changed['revision'])
+
+    def fake_design(self):
+        from unittest.mock import patch
+        sent, state = [], {'name': 'Design', 'active_sketch': None, 'document_id': 'one'}
+        class FakeClient:
+            def __init__(self, *args):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def call(self, *args):
+                return state
+            def execute(self, command, params=None):
+                if command == 'document.revision':
+                    if state['document_id'] is None:
+                        raise transport.bridge.CommandError('unknown command `document.revision`')
+                    return {'document_id': state['document_id']}
+                sent.append((command, params))
+        patcher = patch.object(transport, 'Client', FakeClient)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return sent, state
+
+    def test_select_sends_body_names_to_the_linked_design_only(self):
+        sent, state = self.fake_design()
+        self.assertEqual(transport.select(7878, 'secret', ('A', 'B'), 'one'), 'sent')
+        self.assertEqual(transport.select(7878, 'secret', (), 'one'), 'sent')
+        state['active_sketch'] = 0
+        self.assertEqual(transport.select(7878, 'secret', ('A',), 'one'), 'sketch')
+        state.update(active_sketch=None, document_id='two')
+        self.assertEqual(transport.select(7878, 'secret', ('A',), 'one'), 'other')
+        self.assertEqual(sent, [
+            ('select.set', {'items': [{'type': 'body', 'name': 'A'}, {'type': 'body', 'name': 'B'}]}),
+            ('select.clear', None)])
+
+    def test_poll_does_not_export_another_design(self):
+        from unittest.mock import patch
+        _, state = self.fake_design()
+        with patch.object(transport, 'export_snapshot', return_value=[]) as export:
+            self.assertEqual(transport.poll(7878, 'secret', None)['design'], 'one')
+            state.update(document_id='two', name='Other')
+            self.assertEqual(transport.poll(7878, 'secret', None, 'one'), {'other': 'Other'})
+            export.assert_called_once()
+
+    def test_design_identity_without_document_revision(self):
+        _, state = self.fake_design()
+        state.update(document_id=None, path='/designs/part.sc')
+        self.assertEqual(transport.select(7878, 'secret', (), 'path:/designs/part.sc'), 'sent')
+        self.assertEqual(transport.select(7878, 'secret', (), 'path:/designs/other.sc'), 'other')
 
     def test_named_colored_mesh_and_content_hash(self):
         xml = '''<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">

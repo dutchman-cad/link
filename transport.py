@@ -48,17 +48,56 @@ def export_snapshot(client):
     return read_3mf(io.BytesIO(geometry.data))
 
 
-def poll(port, token, previous):
-    """Fetch once on Link's worker, suppressing identical decoded content."""
+def design_id(client, info):
+    """Which design SolidCraft's commands act on now.
+
+    An older SolidCraft has no document.revision; its file, or name, stands in.
+    """
+    try:
+        return client.execute('document.revision')['document_id']
+    except bridge.CommandError as exc:
+        if not str(exc).startswith('unknown command'):
+            raise
+        return 'path:' + str(info.get('path') or info.get('name'))
+
+
+def select(port, token, names, design):
+    """Select the named bodies of the linked design in SolidCraft.
+
+    Returns 'sent', or why nothing was sent: 'other' while another design is active, 'sketch'
+    while a sketch is open. Neither the other design nor the sketch is touched.
+    """
     with Client(port, token) as client:
         info = client.call('document.inspect', {'measure': False})
+        if design_id(client, info) != design:
+            return 'other'
+        if info.get('active_sketch') is not None:
+            return 'sketch'
+        if names:
+            client.execute('select.set', {'items': [{'type': 'body', 'name': n} for n in names]})
+        else:
+            client.execute('select.clear')
+    return 'sent'
+
+
+def poll(port, token, previous, linked=None):
+    """Fetch once on Link's worker, suppressing identical decoded content.
+
+    With `linked`, the id of the design already imported, another active design is not exported:
+    the reply is {'other': its name}.
+    """
+    with Client(port, token) as client:
+        info = client.call('document.inspect', {'measure': False})
+        design = design_id(client, info)
+        if linked is not None and design != linked:
+            return {'other': info.get('name', '')}
         bodies = export_snapshot(client)
         after = client.call('document.inspect', {'measure': False})
         fields = lambda value: {k: value.get(k) for k in ('name', 'path', 'bodies', 'parameters')}
-        if fields(after) != fields(info):
+        if fields(after) != fields(info) or design_id(client, after) != design:
             raise ControlError('Design changed during export; retrying next poll')
         content = dict(metadata=fields(after), bodies=[(b['name'], b['hash']) for b in bodies])
         revision = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
         if revision == previous:
             return None
-        return dict(revision=revision, name=after.get('name', 'Design'), bodies=bodies)
+        return dict(revision=revision, design=design, name=after.get('name', 'Design'), bodies=bodies)
