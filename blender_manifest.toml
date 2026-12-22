@@ -12,4 +12,4 @@ license = ["SPDX:GPL-3.0-or-later"]
 network = "Connect to SolidCraft's authenticated localhost control channel"
 files = "Read the local control token and exchange temporary 3MF exports"
 [build]
-paths_exclude_pattern = [".git/", "__pycache__/", "tests/", "*.log", "*.zip", "BRIEF.md"]
+paths_exclude_pattern = [".git/", ".github/", ".gitignore", "shots/", "__pycache__/", "tests/", "*.log", "*.zip", "BRIEF.md"]

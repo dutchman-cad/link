@@ -3,6 +3,7 @@
 import queue
 import threading
 import time
+import uuid
 
 import bpy
 from bpy.app.handlers import persistent
@@ -11,6 +12,8 @@ from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty,
 from . import transport
 
 _runtime = None
+# A load ended the link; say so in the file that was loaded.
+_ended_by_load = False
 
 
 def _remove_object(obj):
@@ -45,36 +48,66 @@ def _color_material(color):
 
 
 class LinkSession:
+    # Undo, redo, and file loading replace Blender's data, so a session holds no reference to any
+    # of it: the scene and the collection are looked up again by id every time.
     def __init__(self, scene, port, token):
-        self.scene = scene
+        self.scene_uid = scene.session_uid
+        # Marks this link's collection, which undo and redo may bring back under another id.
+        self.key = uuid.uuid4().hex
+        self.collection_uid = None
+        self.generation = 0
+        self.undone = False
         self.port, self.token = port, token
         self.revision = None
-        self.collection = None
         self.results = queue.Queue(maxsize=1)
         self.busy = False
         self.next_poll = 0
         self.active = True
         self.updates = 0
 
+    @property
+    def scene(self):
+        return next((s for s in bpy.data.scenes if s.session_uid == self.scene_uid), None)
+
+    @property
+    def collection(self):
+        if self.collection_uid is None:
+            return None
+        ours = [c for c in bpy.data.collections if c.get('dutchman_session') == self.key]
+        return next((c for c in ours if c.session_uid == self.collection_uid),
+                    ours[0] if ours else None)
+
+    def reverted(self):
+        """After undo or redo: the linked meshes may be older than the design, so import again."""
+        self.generation += 1
+        self.revision = None
+        self.undone = True
+        self.next_poll = 0
+
     def request(self):
         # Capture plain Python values only. This worker never accesses bpy.
         port, token, previous, results = self.port, self.token, self.revision, self.results
+        generation = self.generation
         def work():
             try:
-                result = (transport.poll(port, token, previous), None)
+                result = (generation, transport.poll(port, token, previous), None)
             except Exception as exc:
-                result = (None, str(exc) or type(exc).__name__)
+                result = (generation, None, str(exc) or type(exc).__name__)
             results.put(result)
         self.busy = True
         threading.Thread(target=work, name='Dutchman socket', daemon=True).start()
 
     def apply(self, snapshot):
-        settings = self.scene.dutchman_link
-        if self.collection is None:
-            self.collection = bpy.data.collections.new('SolidCraft: ' + snapshot['name'])
-            self.scene.collection.children.link(self.collection)
+        scene = self.scene
+        settings = scene.dutchman_link
+        collection = self.collection
+        if collection is None:
+            collection = bpy.data.collections.new('SolidCraft: ' + snapshot['name'])
+            collection['dutchman_session'] = self.key
+            scene.collection.children.link(collection)
+            self.collection_uid = collection.session_uid
         staging = bpy.data.collections.new('Dutchman staging')
-        self.scene.collection.children.link(staging)
+        scene.collection.children.link(staging)
         staging.hide_viewport = True
         staging.hide_render = True
         staged = []
@@ -94,15 +127,18 @@ class LinkSession:
                 mesh.polygons.foreach_set('material_index', [indices[c] for c in body['colors']])
                 obj['dutchman_body'] = body['name']
                 obj['dutchman_hash'] = body['hash']
-            existing = {o['dutchman_body']: o for o in self.collection.objects
+            existing = {o['dutchman_body']: o for o in collection.objects
                         if 'dutchman_body' in o}
             incoming = {o['dutchman_body'] for o in staged}
-            if any(o.mode != 'OBJECT' for o in existing.values()):
+            # Only what is about to be replaced or removed must be out of Edit Mode.
+            hashes = {o['dutchman_body']: o['dutchman_hash'] for o in staged}
+            if any(o.mode != 'OBJECT' and o.get('dutchman_hash') != hashes.get(name)
+                   for name, o in existing.items()):
                 raise transport.ControlError('Leave Edit Mode to update linked bodies')
             for obj in staged:
                 old = existing.get(obj['dutchman_body'])
                 if old is None:
-                    self.collection.objects.link(obj)
+                    collection.objects.link(obj)
                     staging.objects.unlink(obj)
                     obj.name = obj['dutchman_body']
                 elif old.get('dutchman_hash') != obj['dutchman_hash']:
@@ -124,7 +160,7 @@ class LinkSession:
             for name, obj in existing.items():
                 if name not in incoming:
                     _remove_object(obj)
-            self.collection.name = 'SolidCraft: ' + snapshot['name']
+            collection.name = 'SolidCraft: ' + snapshot['name']
             self.revision = snapshot['revision']
             self.updates += 1
         finally:
@@ -138,31 +174,68 @@ class LinkSession:
     def tick(self):
         if not self.active:
             return None
-        settings = self.scene.dutchman_link
         try:
-            if self.busy:
-                try:
-                    snapshot, error = self.results.get_nowait()
-                except queue.Empty:
-                    return .05
-                self.busy = False
+            return self.step()
+        except Exception as exc:
+            # A timer that raises is dropped without a word; report it and carry on.
+            scene = self.scene
+            if scene is not None:
+                scene.dutchman_link.status = 'Error: ' + (str(exc) or type(exc).__name__)[:220]
+                self.next_poll = time.monotonic() + scene.dutchman_link.interval
+            _redraw()
+            return .05
+
+    def step(self):
+        scene = self.scene
+        if scene is None:
+            return end('Unlinked: the linked scene was deleted')
+        if self.collection_uid is not None:
+            collection = self.collection
+            if collection is not None and collection in scene.collection.children_recursive:
+                self.collection_uid = collection.session_uid
+            elif self.undone:
+                # Undone to before the first import: import again.
+                self.collection_uid = None
+            else:
+                return end('Unlinked: the linked collection was deleted')
+        self.undone = False
+        settings = scene.dutchman_link
+        if self.busy:
+            try:
+                generation, snapshot, error = self.results.get_nowait()
+            except queue.Empty:
+                return .05
+            self.busy = False
+            # A reply to a request made before an undo or redo is out of date.
+            if generation == self.generation:
                 self.next_poll = time.monotonic() + settings.interval
                 if error:
                     settings.status = 'Error: ' + error[:220]
                 else:
                     if snapshot is not None:
                         self.apply(snapshot)
-                    settings.status = f'Linked — {len(self.collection.objects)} bodies'
-            if not self.busy and time.monotonic() >= self.next_poll:
-                self.request()
-        except Exception as exc:
-            settings.status = 'Error: ' + (str(exc) or type(exc).__name__)[:220]
-            self.next_poll = time.monotonic() + settings.interval
-        for screen in bpy.data.screens:
-            for area in screen.areas:
-                if area.type == 'VIEW_3D':
-                    area.tag_redraw()
+                    collection = self.collection
+                    if collection is not None:
+                        settings.status = f'Linked — {len(collection.objects)} bodies'
+        if not self.busy and time.monotonic() >= self.next_poll:
+            self.request()
+        _redraw()
         return .05
+
+
+def _redraw():
+    for screen in bpy.data.screens:
+        for area in screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+
+def end(message):
+    """Unlink and say why in every scene, since the linked one may be gone."""
+    unlink()
+    for scene in bpy.data.scenes:
+        scene.dutchman_link.status = message
+    _redraw()
 
 
 def unlink():
@@ -242,7 +315,27 @@ class DUTCHMAN_PT_link(bpy.types.Panel):
 
 @persistent
 def _load_pre(_):
+    global _ended_by_load
+    _ended_by_load = _runtime is not None
     unlink()
+
+
+@persistent
+def _load_post(_):
+    global _ended_by_load
+    if _ended_by_load:
+        _ended_by_load = False
+        end('Unlinked: another file was opened')
+
+
+@persistent
+def _reverted(*_):
+    if _runtime:
+        _runtime.reverted()
+
+
+_handlers = (('load_pre', _load_pre), ('load_post', _load_post),
+             ('undo_post', _reverted), ('redo_post', _reverted))
 
 
 _classes = (DutchmanSettings, DUTCHMAN_OT_link, DUTCHMAN_OT_unlink, DUTCHMAN_PT_link)
@@ -252,13 +345,15 @@ def register():
     for cls in _classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.dutchman_link = PointerProperty(type=DutchmanSettings)
-    bpy.app.handlers.load_pre.append(_load_pre)
+    for name, handler in _handlers:
+        getattr(bpy.app.handlers, name).append(handler)
 
 
 def unregister():
     unlink()
-    if _load_pre in bpy.app.handlers.load_pre:
-        bpy.app.handlers.load_pre.remove(_load_pre)
+    for name, handler in _handlers:
+        if handler in getattr(bpy.app.handlers, name):
+            getattr(bpy.app.handlers, name).remove(handler)
     del bpy.types.Scene.dutchman_link
     for cls in reversed(_classes):
         bpy.utils.unregister_class(cls)

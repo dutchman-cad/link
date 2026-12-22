@@ -13,8 +13,12 @@ import sys
 import tempfile
 import time
 import zipfile
+import unittest
 
-import bpy
+try:
+    import bpy
+except ImportError:  # unittest discovery outside Blender
+    raise unittest.SkipTest('run inside Blender; see the README')
 from mathutils import Vector
 
 ROOT = Path(__file__).resolve().parents[1]
