@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  # The live test needs SolidCraft and a display. Never run it here.
+  DUTCHMAN_LIVE: "0"
+
+jobs:
+  unit:
+    name: Unit tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # Blender 4.2 LTS ships Python 3.11, Blender 5.x ships 3.13.
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Manifest is valid TOML with the required keys
+        run: |
+          python3 - <<'PY'
+          import tomllib
+          with open('blender_manifest.toml', 'rb') as stream:
+              manifest = tomllib.load(stream)
+          required = ['schema_version', 'id', 'version', 'name', 'tagline', 'maintainer', 'type',
+                      'blender_version_min', 'license']
+          missing = [key for key in required if not manifest.get(key)]
+          assert not missing, f'missing manifest keys: {missing}'
+          PY
+
+  extension:
+    name: Extension build (Blender 4.2 LTS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BLENDER_VERSION: "4.2.23"
+      BLENDER_SHA256: bea0eb3146be13eae6225409a117b215184f41b7f79e799f97cb3abb8f6dc404
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Libraries Blender loads at startup
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          libgl1 libsm6 libxfixes3 libxi6 libxkbcommon0 libxrender1 libxxf86vm1
+      - name: Download the official Blender release and check it
+        run: |
+          name="blender-$BLENDER_VERSION-linux-x64"
+          curl -sSfL -o "$RUNNER_TEMP/$name.tar.xz" \
+            "https://download.blender.org/release/Blender${BLENDER_VERSION%.*}/$name.tar.xz"
+          echo "$BLENDER_SHA256  $RUNNER_TEMP/$name.tar.xz" | sha256sum -c
+          tar -xf "$RUNNER_TEMP/$name.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      - name: Build and validate the extension
+        run: |
+          blender --command extension build --source-dir . --output-dir "$RUNNER_TEMP"
+          blender --command extension validate "$RUNNER_TEMP"/dutchman_link-*.zip

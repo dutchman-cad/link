@@ -7,8 +7,12 @@ These fixtures do not substitute for the real SolidCraft test in test_link.py.
 import importlib.util
 from pathlib import Path
 import sys
+import unittest
 
-import bpy
+try:
+    import bpy
+except ImportError:  # unittest discovery outside Blender
+    raise unittest.SkipTest('run inside Blender; see the README')
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('dutchman_link', ROOT / '__init__.py',

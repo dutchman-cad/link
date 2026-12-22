@@ -36,7 +36,9 @@ Or paste the token instead. Tokens are password fields and never saved in `.blen
 The default poll interval is 1 second. Errors appear in the sidebar and retry on the
 next interval. **Unlink** stops polling and retains imported objects. Linking again
 creates a fresh collection; delete an old collection yourself if no longer needed.
-Opening another `.blend` disconnects the link.
+Undo and redo keep the link: after either one, Link imports the design again, so the meshes match
+SolidCraft even when the undo step was older. Deleting the linked collection or scene, or opening
+another `.blend`, ends the link, and the panel says why.
 
 Each design imports into `SolidCraft: <design name>`, with one mesh object per body.
 Mesh coordinates convert SolidCraft millimetres to Blender metres, with Z up.
@@ -99,6 +101,14 @@ while real worker I/O and interval deadlines run normally.
 ```sh
 DUTCHMAN_TEST_PORT=17894 flatpak run --filesystem=~/.local/share/solidcraft:ro --filesystem="$PWD" \
   org.blender.Blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_link.py"
+```
+
+`tests/test_undo.py` covers undo, redo, deletion, and file loading in Blender with its window open
+(no `-b`), with a stand-in for SolidCraft:
+
+```sh
+flatpak run --filesystem="$PWD" org.blender.Blender --factory-startup --python-exit-code 1 \
+  --python "$PWD/tests/test_undo.py"
 ```
 
 See `tests/VALIDATION.md` for the local run and its environment limitations.
