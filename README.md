@@ -10,14 +10,9 @@ Part of [Dutchman CAD](https://github.com/dutchman-cad), with [Dutchman Convert]
 
 ## Install
 
-Create an extension zip with these files at its root:
-
-```sh
-python -m zipfile -c dutchman_link-0.1.0.zip blender_manifest.toml __init__.py transport.py mesh.py dutchman_link LICENSE README.md
-```
-
-In Blender: **Preferences > Get Extensions > Install from Disk**, select the zip,
-and enable Dutchman Link. Open the 3D View sidebar (N), **Dutchman Link** tab.
+Follow the [install guide](docs/INSTALL.md). In short, build the zip with
+`blender --command extension build`, then in Blender choose **Preferences > Get Extensions >
+Install from Disk**, and open the 3D View sidebar (N), **Dutchman Link** tab.
 
 ## Use
 
@@ -49,6 +44,17 @@ Disable it to use SolidCraft colours on subsequent changed bodies. Unchanged bod
 are untouched. New bodies are added; deleted bodies are removed. Do not manually
 edit linked mesh geometry you need to keep: the next source edit replaces it.
 
+**Highlight in SolidCraft** is on by default. **Picking or deselecting linked objects in Blender
+replaces the selection in SolidCraft** with their bodies, or clears it. Turn it off with the
+**Highlight in SolidCraft** checkbox in the Dutchman Link tab; Blender picks then stay in Blender.
+While a sketch is open in SolidCraft, the pick waits until you finish it. SolidCraft's selection is
+not copied back to Blender, and a change in the design (an edit, rename, or delete) does not send
+anything by itself.
+
+A link follows one design. While another design is active in SolidCraft, the linked objects stay as
+they are, nothing is selected there, and the panel says it is waiting. Go back to the linked design,
+or **Unlink** and **Link** to follow the other one.
+
 ## Transport and polling
 
 OBJ was checked: it exports one `o` per body but replaces whitespace in names and
@@ -69,13 +75,13 @@ each interval and compares decoded geometry and colour hashes, excluding ZIP
 metadata. Document metadata is checked before and after export. Rapid edits can
 still race an export until an atomic upstream revision is documented.
 
-Future documented revision queries and GLB support are tracked in
+Cheaper change detection from the document revision, and GLB support, are tracked in
 [SolidCraft #6646](https://github.com/tangency-labs/solidcraft/issues/6646) and
 [#1553](https://github.com/tangency-labs/solidcraft/issues/1553).
 
 ## Limits
 
-Prototype: flat body mapping by exact source name, no hierarchy or selection sync.
+Prototype: flat body mapping by exact source name, no hierarchy; selection goes one way, by body.
 Renaming a body removes/recreates its Blender object; names must be unique. Blender
 may suffix display names if unrelated objects already have the same name; source
 names are retained in the `dutchman_body` custom property. Body deletion removes its
@@ -84,34 +90,43 @@ coordinates combine with the user's preserved Blender transform. Topology-changi
 updates cannot retain semantic face assignments. Leave Edit Mode to update meshes.
 One active link per Blender window. No link/token restoration on file load.
 After restarting SolidCraft, Unlink/Link again to read its new launch token.
-Identically named unsaved documents can have colliding revision/body metadata;
-relink when switching between those until upstream exposes a document ID.
+Designs are told apart by SolidCraft's `document.revision` id. A SolidCraft without that command
+is matched by file path or name, so there two unsaved designs with the same name look alike.
 The token grants SolidCraft control access; communication stays on localhost.
 
 ## Validation
 
-`tests/test_link.py` installs/enables a real extension zip, connects to the running
-SolidCraft sample, makes two deterministic bodies, checks names/counts, renders
-before/after PNGs, edits a body over the control channel, and checks geometry,
-object identity, untouched mesh, materials, transform, modifiers, add/delete, cleanup,
-unlink, invalid authentication and offline error handling. Background Blender has no
-interactive timer loop: the test pumps the registered callback on the main thread
-while real worker I/O and interval deadlines run normally.
+The standard-library tests run anywhere:
 
 ```sh
-DUTCHMAN_TEST_PORT=17894 flatpak run --filesystem=~/.local/share/solidcraft:ro --filesystem="$PWD" \
-  org.blender.Blender -b --factory-startup --python-exit-code 1 --python "$PWD/tests/test_link.py"
+python3 -m unittest discover -s tests -v
 ```
 
-`tests/test_undo.py` covers undo, redo, deletion, and file loading in Blender with its window open
-(no `-b`), with a stand-in for SolidCraft:
+The live test is opt-in. It starts SolidCraft and Blender on throwaway profiles, and is skipped
+when either program or a private X display (Xvfb, or `DUTCHMAN_LIVE_DISPLAY`) is missing:
+
+```sh
+DUTCHMAN_LIVE=1 DUTCHMAN_SHOTS="$PWD/shots" python3 -m unittest discover -s tests -p test_live.py -v
+```
+
+`tests/test_reconcile.py` checks mesh reconciliation inside Blender. `tests/test_link.py` installs
+a real extension zip, connects to the sample design, renders before and after PNGs, edits a body
+over the control channel, and checks geometry, object identity, the untouched mesh, materials,
+transform, modifiers, add and delete, selection sync, a second design, cleanup, unlink, invalid authentication, and
+offline error handling. Background Blender has no interactive timer loop, so the test pumps the
+registered callback on the main thread while real worker I/O and interval deadlines run normally.
+`tests/test_sync.py` checks selection sync, design switching, and errors in background Blender
+against a stand-in for SolidCraft. `tests/test_undo.py` covers undo, redo, deletion, and file
+loading in Blender with its window open (no `-b`), also with a stand-in:
 
 ```sh
 flatpak run --filesystem="$PWD" org.blender.Blender --factory-startup --python-exit-code 1 \
   --python "$PWD/tests/test_undo.py"
 ```
 
-See `tests/VALIDATION.md` for the local run and its environment limitations.
+The live test runs all of these. `tests/test_live.py` says which environment variables name the programs and the display.
+
+See `tests/VALIDATION.md` for the latest run.
 
 ## License and API references
 

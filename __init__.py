@@ -64,6 +64,18 @@ class LinkSession:
         self.next_poll = 0
         self.active = True
         self.updates = 0
+        # The imported design's id, and the name of another design while that one is active.
+        self.design = None
+        self.waiting = None
+        self.error = None
+        # Body names last sent to SolidCraft's selection; empty until something is picked here.
+        self.selected = ()
+        self.select_after = 0
+        self.selection_error = None
+        self.sketch_open = False
+        # Set when Blender's selection changed for some other reason than a pick: take it as the
+        # new starting point after the next poll, and send nothing before that.
+        self.rebase = False
 
     @property
     def scene(self):
@@ -82,17 +94,45 @@ class LinkSession:
         self.generation += 1
         self.revision = None
         self.undone = True
+        self.rebase = True
         self.next_poll = 0
+
+    def picked(self):
+        """Names of the linked bodies selected in Blender; a duplicated object adds nothing."""
+        collection, scene = self.collection, self.scene
+        context = bpy.context
+        layer = context.view_layer if context.scene == scene else scene.view_layers[0]
+        return tuple(sorted({
+            o['dutchman_body'] for o in collection.objects
+            if 'dutchman_body' in o and o.name in layer.objects and o.select_get(view_layer=layer)}))
+
+    def request_selection(self, names):
+        port, token, design, results = self.port, self.token, self.design, self.results
+        generation = self.generation
+        def work():
+            try:
+                value = (names, transport.select(port, token, names, design), False)
+                error = None
+            except Exception as exc:
+                # A command SolidCraft refused stays refused; anything else is worth another try.
+                refused = (isinstance(exc, transport.bridge.CommandError)
+                           and not isinstance(exc, (transport.bridge.BusyError,
+                                                    transport.bridge.RunningError)))
+                value, error = (names, 'failed', refused), str(exc) or type(exc).__name__
+            results.put(('select', generation, value, error))
+        self.busy = True
+        threading.Thread(target=work, name='Dutchman socket', daemon=True).start()
 
     def request(self):
         # Capture plain Python values only. This worker never accesses bpy.
         port, token, previous, results = self.port, self.token, self.revision, self.results
+        design = self.design
         generation = self.generation
         def work():
             try:
-                result = (generation, transport.poll(port, token, previous), None)
+                result = ('poll', generation, transport.poll(port, token, previous, design), None)
             except Exception as exc:
-                result = (generation, None, str(exc) or type(exc).__name__)
+                result = ('poll', generation, None, str(exc) or type(exc).__name__)
             results.put(result)
         self.busy = True
         threading.Thread(target=work, name='Dutchman socket', daemon=True).start()
@@ -161,6 +201,7 @@ class LinkSession:
                 if name not in incoming:
                     _remove_object(obj)
             collection.name = 'SolidCraft: ' + snapshot['name']
+            self.design = snapshot.get('design')
             self.revision = snapshot['revision']
             self.updates += 1
         finally:
@@ -202,25 +243,85 @@ class LinkSession:
         settings = scene.dutchman_link
         if self.busy:
             try:
-                generation, snapshot, error = self.results.get_nowait()
+                kind, generation, value, error = self.results.get_nowait()
             except queue.Empty:
                 return .05
             self.busy = False
             # A reply to a request made before an undo or redo is out of date.
             if generation == self.generation:
-                self.next_poll = time.monotonic() + settings.interval
-                if error:
-                    settings.status = 'Error: ' + error[:220]
+                if kind == 'select':
+                    self.selection_done(value, error, settings)
                 else:
-                    if snapshot is not None:
-                        self.apply(snapshot)
-                    collection = self.collection
-                    if collection is not None:
-                        settings.status = f'Linked — {len(collection.objects)} bodies'
+                    self.next_poll = time.monotonic() + settings.interval
+                    self.poll_done(value, error, settings)
+                self.describe(settings)
+        if not settings.sync_selection:
+            self.selected, self.selection_error, self.sketch_open = (), None, False
+        elif (not self.busy and not self.rebase and self.waiting is None
+              and self.collection is not None and time.monotonic() >= self.select_after):
+            names = self.picked()
+            if names != self.selected:
+                self.request_selection(names)
+            else:
+                self.sketch_open = False
         if not self.busy and time.monotonic() >= self.next_poll:
             self.request()
         _redraw()
         return .05
+
+    def selection_done(self, value, error, settings):
+        names, outcome, refused = value
+        self.sketch_open = outcome == 'sketch'
+        if outcome == 'sent':
+            self.selected, self.selection_error = names, None
+            return
+        if error:
+            self.selection_error = error
+        if refused:
+            self.selected = names
+            return
+        if outcome == 'other':
+            # The pick was made for a design that is not active; it is dropped on return.
+            self.rebase = True
+            self.next_poll = 0
+            return
+        # Try again soon, however long the poll interval is.
+        self.select_after = time.monotonic() + min(settings.interval, 5)
+
+    def poll_done(self, value, error, settings):
+        self.error = error
+        if error:
+            return
+        if value is not None and 'other' in value:
+            self.waiting, self.rebase = value['other'], True
+            return
+        self.waiting = None
+        keep_pick = False
+        if value is not None:
+            # A pick made here and not sent yet is kept. Any other change to the selection
+            # comes from the import itself, and must not replace what is selected there.
+            keep_pick = (settings.sync_selection and not self.rebase
+                         and self.collection is not None and self.picked() != self.selected)
+            self.apply(value)
+        if (value is not None or self.rebase) and not keep_pick and self.collection is not None:
+            self.selected, self.rebase = self.picked(), False
+
+    def describe(self, settings):
+        collection = self.collection
+        if self.error:
+            text = 'Error: ' + self.error[:220]
+        elif self.waiting is not None:
+            text = (f'Linked, waiting: SolidCraft shows another design ({self.waiting}). Go back to '
+                    'the linked one, or Unlink and Link to follow this one.')
+        elif collection is not None:
+            text = f'Linked — {len(collection.objects)} bodies'
+            if self.sketch_open:
+                text += '. Selection waits: a sketch is open in SolidCraft'
+        else:
+            return
+        if self.selection_error:
+            text += '. Selection: ' + self.selection_error[:220]
+        settings.status = text
 
 
 def _redraw():
@@ -269,6 +370,9 @@ class DutchmanSettings(bpy.types.PropertyGroup):
                           description='Leave empty to read the SolidCraft token file automatically')
     interval: FloatProperty(name='Poll interval', default=1.0, min=.1, max=3600, unit='TIME')
     keep_materials: BoolProperty(name='Keep my materials', default=True)
+    sync_selection: BoolProperty(name='Highlight in SolidCraft', default=True,
+                                 description='Picking or deselecting linked objects here replaces '
+                                             'the selection in SolidCraft')
     status: StringProperty(default='Unlinked', options={'SKIP_SAVE'})
 
 
@@ -307,6 +411,7 @@ class DUTCHMAN_PT_link(bpy.types.Panel):
         layout.operator('dutchman.unlink' if _runtime else 'dutchman.link')
         layout.prop(settings, 'interval')
         layout.prop(settings, 'keep_materials')
+        layout.prop(settings, 'sync_selection')
         # Wrap long server errors so the message remains readable in a narrow sidebar.
         import textwrap
         for line in textwrap.wrap(settings.status, width=38):
